@@ -140,6 +140,39 @@ adb push xrc-keymap.txt /data/local/tmp/
 
 The daemon reloads the file automatically on the next key press. Key names are Android `KeyEvent.KEYCODE_*` names (the `KEYCODE_` prefix is optional).
 
+## Wireless debugging fallback (experimental)
+
+On devices that close TCP port 5555 after reboot, the app can discover the local
+`_adb-tls-connect._tcp` service and connect using TLS 1.3 with its saved ADB key.
+The legacy port is tried first. Discovery accepts addresses assigned to this
+device, and the TLS connection uses loopback.
+
+To allow the app to restore Wireless debugging after Wi-Fi returns, grant the
+following permission once through an authorized ADB connection:
+
+```sh
+adb shell pm grant com.kaan.xrc android.permission.WRITE_SECURE_SETTINGS
+```
+
+This grant allows the app to modify secure system settings and enables unattended
+debugging startup. Grant it only on a trusted network. To withdraw it:
+
+```sh
+adb shell pm revoke com.kaan.xrc android.permission.WRITE_SECURE_SETTINGS
+```
+
+Without this grant, enable Wireless debugging manually before using the fallback.
+The app requires its own key to be authorized. TLS pairing-code enrollment is
+not implemented by this patch. An existing authorization through port 5555 may
+be usable, depending on the device firmware. A laptop's separate ADB pairing
+does not authorize this app's key.
+
+Tested in a separately packaged build on a Chromecast with Google TV. Wireless
+debugging connected after reboot. Remote button forwarding worked after manually
+reconnecting the Xiaomi remote and restarting the bridge. Fully automatic
+Bluetooth recovery remains unresolved. The existing running status checks for
+a process and does not verify a live Bluetooth report subscription.
+
 ## Start on boot
 
 - The app is **direct-boot aware**: as soon as `LOCKED_BOOT_COMPLETED` arrives (~25 s after power-on) it starts the daemon if adb is up, retries every 1.5 s otherwise, and falls back to JobScheduler. `BOOT_COMPLETED` and app updates trigger it as well (the start command is idempotent).

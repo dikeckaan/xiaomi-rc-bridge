@@ -30,6 +30,7 @@ import java.security.spec.X509EncodedKeySpec;
 public class AdbClient {
     static final int CNXN = 0x4e584e43, AUTH = 0x48545541, OPEN = 0x4e45504f, OKAY = 0x59414b4f,
             CLSE = 0x45534c43, WRTE = 0x45545257;
+    static final int STLS = 0x534c5453;
     static final int VERSION = 0x01000000, MAXDATA = 256 * 1024;
     static final int AUTH_TOKEN = 1, AUTH_SIGNATURE = 2, AUTH_RSAPUBLICKEY = 3;
     static final byte[] SHA1_DIGEST_INFO = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14};
@@ -42,7 +43,7 @@ public class AdbClient {
 
     public AdbClient(Context ctx) throws Exception { keys = loadOrCreateKeys(ctx); }
 
-    static KeyPair loadOrCreateKeys(Context ctx) throws Exception {
+    static synchronized KeyPair loadOrCreateKeys(Context ctx) throws Exception {
         // device-protected storage: readable at LOCKED_BOOT_COMPLETED, before the user storage is unlocked
         File dir = ctx.createDeviceProtectedStorageContext().getFilesDir();
         File priv = new File(dir, "adbkey"), pub = new File(dir, "adbkey.pub");
@@ -137,6 +138,10 @@ public class AdbClient {
         Msg m = new Msg();
         m.cmd = h.getInt(); m.a0 = h.getInt(); m.a1 = h.getInt();
         int len = h.getInt();
+        h.getInt(); // legacy checksum
+        if (h.getInt() != ~m.cmd || len < 0 || len > MAXDATA) {
+            throw new IOException("Invalid ADB packet header");
+        }
         m.data = new byte[len];
         in.readFully(m.data);
         return m;
@@ -146,7 +151,7 @@ public class AdbClient {
      * Runs a shell command on the local adbd and returns its output.
      * Throws AuthPendingException when this app's key is not yet authorized (the TV shows a prompt).
      */
-    public String shell(String host, int port, String command, int timeoutMs) throws Exception {
+    public String shell(String host, int port, String command, int timeoutMs, boolean wireless) throws Exception {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress(host, port), 3000);
             s.setSoTimeout(timeoutMs);
@@ -163,6 +168,17 @@ public class AdbClient {
                     if (sentKey) throw new AuthPendingException();
                     throw e;
                 }
+                if (m.cmd == STLS && wireless) {
+                    send(out, STLS, 0x01000000, 0, null);
+                    try (javax.net.ssl.SSLSocket tls = WirelessAdb.encrypt(s, keys)) {
+                        tls.setSoTimeout(timeoutMs);
+                        tls.startHandshake();
+                        DataInputStream secureInput = new DataInputStream(tls.getInputStream());
+                        if (recv(secureInput).cmd != CNXN) throw new IOException("Wireless ADB rejected this key");
+                        return runShell(secureInput, tls.getOutputStream(), command);
+                    }
+                }
+                if (wireless) throw new IOException("Local Wireless ADB did not negotiate TLS");
                 if (m.cmd == CNXN) break;
                 if (m.cmd != AUTH || m.a0 != AUTH_TOKEN) throw new IOException("unexpected adb msg 0x" + Integer.toHexString(m.cmd));
                 if (!sentSig) {
@@ -178,28 +194,32 @@ public class AdbClient {
             }
             s.setSoTimeout(timeoutMs);
 
-            final int local = 1;
-            send(out, OPEN, local, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
-            ByteArrayOutputStream result = new ByteArrayOutputStream();
-            int remote = 0;
-            while (true) {
-                Msg m;
-                try {
-                    m = recv(in);
-                } catch (java.io.EOFException e) {
-                    break;
-                }
-                if (m.cmd == OKAY) {
-                    remote = m.a0;
-                } else if (m.cmd == WRTE) {
-                    result.write(m.data);
-                    send(out, OKAY, local, m.a0, null);
-                } else if (m.cmd == CLSE) {
-                    if (remote != 0) send(out, CLSE, local, remote, null);
-                    break;
-                }
-            }
-            return result.toString("UTF-8");
+            return runShell(in, out, command);
         }
+    }
+
+    private static String runShell(DataInputStream in, OutputStream out, String command) throws IOException {
+        final int local = 1;
+        send(out, OPEN, local, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        int remote = 0;
+        while (true) {
+            Msg m;
+            try {
+                m = recv(in);
+            } catch (java.io.EOFException e) {
+                throw new IOException("ADB disconnected before closing the shell", e);
+            }
+            if (m.cmd == OKAY) {
+                remote = m.a0;
+            } else if (m.cmd == WRTE) {
+                result.write(m.data);
+                send(out, OKAY, local, m.a0, null);
+            } else if (m.cmd == CLSE) {
+                if (remote != 0) send(out, CLSE, local, remote, null);
+                break;
+            }
+        }
+        return result.toString("UTF-8");
     }
 }

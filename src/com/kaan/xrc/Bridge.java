@@ -80,6 +80,12 @@ public class Bridge {
     }
 
     static String run(Context ctx, String cmd) throws Exception {
-        return new AdbClient(ctx).shell(HOST, PORT, cmd, 15000);
+        AdbClient client = new AdbClient(ctx);
+        try {
+            return client.shell(HOST, PORT, cmd, 15000, false);
+        } catch (java.net.ConnectException unavailable) {
+            int wirelessPort = WirelessAdb.resolve(ctx);
+            return client.shell(HOST, wirelessPort, cmd, 15000, true);
+        }
     }
 }
